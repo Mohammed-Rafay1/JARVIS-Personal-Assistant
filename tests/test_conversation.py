@@ -135,6 +135,57 @@ def test_persona_is_friendly_knows_itself_and_stays_cacheable():
     assert p == system_prompt("sir")  # identical on every call, so Ollama reuses the cached prefix
 
 
+def test_the_date_goes_with_the_question_not_in_the_cached_instructions(monkeypatch):
+    """23 Nov: the date near the start of the instructions made the first question after midnight re-read ~935
+    tokens (10-25 s). Now the instructions are the same every day, and the date is a note before the question."""
+    import datetime as dt
+
+    from jarvis.brain import llm as L
+
+    class Day(dt.date):
+        d = dt.date(2026, 11, 23)
+
+        @classmethod
+        def today(cls):
+            return cls.d
+    monkeypatch.setattr(L.dt, "date", Day)
+    monday = L.system_prompt("sir")
+    Day.d = dt.date(2026, 11, 24)
+    assert L.system_prompt("sir") == monday and "Today is" not in monday
+
+    sent = {}
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            yield '{"message": {"content": "Tuesday."}, "done": true}'
+
+    class Stream:
+        async def __aenter__(self):
+            return Resp()
+
+        async def __aexit__(self, *a):
+            return False
+
+    class Client:
+        def stream(self, method, url, json):
+            sent.update(json)
+            return Stream()
+
+    m = L.LLM.__new__(L.LLM)
+    m.client, m.host, m.model, m.keep_alive, m.address_as, m.chat_temperature = Client(), "h", "x", "8h", "sir", 0.6
+
+    async def go():
+        return [x async for x in m.chat([{"role": "user", "content": "What day is it?"}], [], context="Plan: gym")]
+    asyncio.run(go())
+    msgs = sent["messages"]
+    assert msgs[0]["content"] == monday
+    assert [m["role"] for m in msgs].count("system") == 1   # Ollama merges system messages into the top block
+    assert msgs[-1] == {"role": "user", "content": "[Today is Tuesday 24 November 2026.\nPlan: gym]\nWhat day is it?"}
+
+
 def test_lists_are_spoken_as_sentences_and_long_answers_stop(jarvis):
     j, _ = jarvis
     j.llm.reply = ("Here are some tips:\n\n1. **Practice**: Rehearse it twice. 2. **Sleep**: Go to bed early. "

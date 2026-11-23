@@ -14,13 +14,14 @@ log = logging.getLogger(__name__)
 
 
 def system_prompt(address_as: str) -> str:
-    # Keep this byte-identical between calls (date only, no clock time): Ollama then reuses the
-    # cached prompt prefix and skips ~1000 tokens of prompt processing on every question.
-    today = dt.date.today().strftime("%A %d %B %Y")
+    # Byte-identical on every call, every day: Ollama then reuses the cached prompt prefix and skips ~1000 tokens
+    # of prompt processing (22-25 s on battery, ~10 s plugged in; measured 23 Nov). The date used to be in here,
+    # near the start, so the first question after midnight re-read nearly all of it; it now goes with each
+    # question (see today_note).
     return (
         "You are JARVIS, the user's personal AI assistant on their Windows laptop: warm, friendly and quick-witted, "
         "with a light British manner, like a trusted friend who also happens to run their computer. "
-        f"Address the user as '{address_as}' now and then, not in every reply. Today is {today}.\n"
+        f"Address the user as '{address_as}' now and then, not in every reply.\n"
         "How you talk:\n"
         "- Everything you say is spoken aloud, so talk the way a friend talks: for chat, opinions and advice two "
         "to four short sentences, for a simple fact one or two. Never use lists, numbering, headings, markdown or "
@@ -70,6 +71,11 @@ def system_prompt(address_as: str) -> str:
         "answer questions. Use the email tools for anything about email. Never offer anything else (no "
         "reminders, alarms, timers, calendar or chat messaging)."
     )
+
+
+def today_note() -> str:
+    """The date, sent just before the question (a few tokens), not in the cached instructions."""
+    return f"Today is {dt.date.today().strftime('%A %d %B %Y')}."
 
 
 def style_examples(address_as: str) -> list[dict]:
@@ -186,9 +192,16 @@ class LLM:
                    max_tokens: int = 200, context: str = "") -> AsyncIterator[tuple[str, Any]]:
         """Yields ("text", chunk) and ("tool", (name, args)). context: facts for this question only (the
         user's planner), placed just before it so the cached start of the prompt stays the same."""
-        extra = [{"role": "system", "content": context}] if context else []
+        # The date and these facts ride on the outgoing copy of your latest message: the one place that is
+        # always after everything cached. (A second "system" message doesn't work: Ollama's template for this
+        # model merges all of them into the block at the top, so every new day, and every change of planner
+        # facts, made it re-read the examples and the conversation: ~7 s on battery, measured 23 Nov.)
+        note = today_note() + ("\n" + context if context else "")
+        last = dict(history[-1])
+        if last.get("role") == "user":
+            last["content"] = f"[{note}]\n{last.get('content', '')}"
         msgs = ([{"role": "system", "content": system_prompt(self.address_as)}]
-                + style_examples(self.address_as) + history[:-1] + extra + history[-1:])
+                + style_examples(self.address_as) + history[:-1] + [last])
         body = {"model": self.model, "messages": msgs, "tools": tools, "stream": True,
                 "keep_alive": self.keep_alive,
                 "options": {**self._opts(), "num_predict": max_tokens, "temperature": self.chat_temperature}}
