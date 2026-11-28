@@ -834,7 +834,7 @@ class Jarvis:
             self.ui.send({"type": "call", "value": "start", "source": source})
             if self.board is not None and self.board.open:  # talking about the board: keep it in view
                 self.ui.send({"type": "call", "value": "mini"})
-            self.ducker and asyncio.get_running_loop().run_in_executor(None, self.ducker.duck)
+            self.ducker and self.ducker.duck_later()
             self.player.play(earcons.WAKE)
             asyncio.create_task(self._warm_llm())  # load the model while you're still talking
             if first_text:
@@ -944,7 +944,7 @@ class Jarvis:
         self.follow_up = False
         self._set_state("idle")
         if self.ducker:
-            asyncio.get_running_loop().run_in_executor(None, self.ducker.restore)
+            self.ducker.restore_later()
         if self.notices:
             batch, self.notices = self.notices, []
             asyncio.create_task(self._announce_mail(batch))
@@ -2868,7 +2868,7 @@ class Jarvis:
             self._interrupt()
             self.follow_up = False
             if self.ducker:
-                asyncio.get_running_loop().run_in_executor(None, self.ducker.duck)
+                self.ducker.duck_later()
             self.task = asyncio.create_task(self.handle_text(msg["text"].strip(), typed=True))
         elif kind == "stop":  # stop talking; in a call, go straight back to listening
             self._interrupt()
@@ -2937,7 +2937,7 @@ class Jarvis:
         elif kind == "quit":
             log.info("quit requested by UI")
             if self.ducker:
-                self.ducker.restore()
+                self.ducker.close()
             asyncio.get_running_loop().stop()
 
 

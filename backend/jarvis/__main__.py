@@ -62,7 +62,7 @@ async def _run(cfg: dict, with_ui: bool, port: int = 0, token: str = "") -> None
         """Quit with RESTART: the supervisor starts a fresh worker (and overlay) on the new code."""
         _EXIT["code"] = RESTART
         if jarvis.ducker:
-            jarvis.ducker.restore()
+            jarvis.ducker.close()
         if ui is not None and ui.poll() is None:
             ui.terminate()
         asyncio.get_running_loop().stop()
@@ -80,7 +80,7 @@ async def _run(cfg: dict, with_ui: bool, port: int = 0, token: str = "") -> None
                 log.info("overlay exited (code %s); shutting down", code)
                 _EXIT["code"] = 0 if code == 0 else 3
                 if jarvis.ducker:
-                    jarvis.ducker.restore()
+                    jarvis.ducker.close()
                 asyncio.get_running_loop().stop()
                 return
 

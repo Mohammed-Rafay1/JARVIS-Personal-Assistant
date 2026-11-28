@@ -5,6 +5,12 @@ volume, and when Jarvis was stopped mid-call (a crash, a forced restart) they we
 call took a quarter of the lowered level (100 -> 25 -> 6 -> 1.5 -> 0), and Windows remembers each app's volume.
 Now the volumes from before are written to disk first and put back on the next start if Jarvis didn't get to
 do it; apps are matched by name (an app that restarts mid-call still gets its volume back).
+
+28 Nov: Chrome at 0% and Remote Desktop at 2% again. An app that stopped playing during the call (a video ended)
+has no audio session when Jarvis puts volumes back, so it was skipped and forgotten, while Windows kept its
+lowered volume for the next time it played; the next call then lowered that. Now an app that isn't there stays
+on file until it plays again and Jarvis next goes idle, and lowering always starts from the volume on file. A
+volume you changed yourself while it was lowered is left as you set it.
 """
 from __future__ import annotations
 
@@ -12,6 +18,7 @@ import json
 import logging
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -29,7 +36,11 @@ class Ducker:
         self.enabled = enabled
         self.state_path = Path(state_path) if state_path else _state_file()
         self._saved: dict[str, float] = {}    # app (exe name) -> its volume before Jarvis lowered it
+        self._set: dict[str, float] = {}      # app -> the volume Jarvis lowered it to (to spot your own changes)
+        self._active = False                  # lowered right now (a call is on)
         self._lock = threading.Lock()
+        # one thread, so "lower" and "put back" always happen in the order they were asked for
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="ducking")
         self.recover()
 
     def _sessions(self):
@@ -55,63 +66,104 @@ class Ducker:
 
     def _write(self) -> None:
         try:
+            if not self._saved:
+                self.state_path.unlink(missing_ok=True)
+                return
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps(self._saved), encoding="utf-8")
+            data = {n: {"was": v, "set": self._set.get(n)} for n, v in self._saved.items()}
+            self.state_path.write_text(json.dumps(data), encoding="utf-8")
         except OSError as e:
             log.warning("couldn't save app volumes: %s", e)
+
+    def duck_later(self) -> None:
+        try:
+            self.pool.submit(self.duck)
+        except RuntimeError:   # Jarvis is closing: nothing is lowered any more
+            pass
+
+    def restore_later(self) -> None:
+        try:
+            self.pool.submit(self.restore)
+        except RuntimeError:   # closing: close() has already put everything back
+            pass
+
+    def close(self) -> None:
+        """On quit or restart: finish anything queued (a late "lower" mustn't land after this), then put back."""
+        self.pool.shutdown(wait=True)
+        self.restore()
 
     def duck(self) -> None:
         if not self.enabled:
             return
         with self._lock:
-            if self._saved:
+            if self._active:
                 return
             try:
                 sessions = list(self._sessions())
+                seen: dict[str, float] = {}
                 for s in sessions:   # an app can have several sessions (Chrome): keep its loudest
                     n = self._name(s)
-                    self._saved[n] = max(self._saved.get(n, 0.0), float(s.SimpleAudioVolume.GetMasterVolume()))
+                    seen[n] = max(seen.get(n, 0.0), float(s.SimpleAudioVolume.GetMasterVolume()))
+                for n, v in seen.items():
+                    # still on file from an earlier call (it went quiet before it could be put back): that's its
+                    # real volume, not the lowered one it plays at now
+                    self._saved.setdefault(n, v)
+                    self._set[n] = round(self._saved[n] * self.level, 4)
                 self._write()        # on disk before anything is lowered
                 for s in sessions:
                     vol = s.SimpleAudioVolume
-                    vol.SetMasterVolume(min(float(vol.GetMasterVolume()), self._saved[self._name(s)] * self.level),
-                                        None)
+                    vol.SetMasterVolume(min(float(vol.GetMasterVolume()), self._set[self._name(s)]), None)
+                self._active = True
             except Exception as e:
                 log.warning("couldn't lower other apps' volume: %s", e)
 
     def restore(self) -> None:
         with self._lock:
+            self._active = False
             if not self._saved:
                 return
-            ok = True
+            back, mine = [], []
             try:
                 for s in self._sessions():
                     n = self._name(s)
-                    if n in self._saved:
-                        try:
-                            s.SimpleAudioVolume.SetMasterVolume(self._saved[n], None)
-                        except Exception as e:
-                            ok = False
-                            log.warning("couldn't put back %s's volume: %s", n, e)
+                    if n not in self._saved:
+                        continue
+                    vol = s.SimpleAudioVolume
+                    try:
+                        cur, low = float(vol.GetMasterVolume()), self._set.get(n)
+                        if low is None or cur <= low + 0.02:
+                            vol.SetMasterVolume(self._saved[n], None)
+                            back.append(n)
+                        else:
+                            mine.append(n)   # you changed it during the call: yours stands
+                    except Exception as e:
+                        log.warning("couldn't put back %s's volume: %s", n, e)
             except Exception as e:
-                ok = False
                 log.warning("couldn't put back app volumes: %s", e)
-            if ok:
-                self._saved.clear()
-                try:
-                    self.state_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for n in set(back) | set(mine):
+                self._saved.pop(n, None)
+                self._set.pop(n, None)
+            if self._saved:   # not playing right now: put back when it plays again
+                log.info("app volume to put back when it plays again: %s",
+                         ", ".join(f"{n} {round(v * 100)}%" for n, v in self._saved.items()))
+            self._write()
 
     def recover(self) -> None:
-        """Volumes Jarvis lowered but never put back (it was stopped mid-call): put them back now."""
+        """Volumes Jarvis lowered but never put back (it was stopped mid-call, or the app had gone quiet): put
+        them back now, or once the app plays again."""
         try:
             saved = json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.is_file() else {}
         except (OSError, ValueError):
             saved = {}
         if not saved:
             return
+        for n, v in saved.items():
+            if isinstance(v, dict):
+                self._saved[str(n)] = float(v.get("was", 1.0))
+                if v.get("set") is not None:
+                    self._set[str(n)] = float(v["set"])
+            else:   # the file from before 28 Nov: just the old volume
+                self._saved[str(n)] = float(v)
         log.info("putting back app volumes left lowered: %s",
-                 ", ".join(f"{k} {round(v * 100)}%" for k, v in saved.items()))
-        self._saved = {str(k): float(v) for k, v in saved.items()}
+                 ", ".join(f"{k} {round(v * 100)}%" for k, v in self._saved.items()))
         self.restore()
