@@ -41,7 +41,22 @@ class Ducker:
         self._lock = threading.Lock()
         # one thread, so "lower" and "put back" always happen in the order they were asked for
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="ducking")
+        self._told = ""                       # the apps last reported as waiting to be put back
         self.recover()
+        threading.Thread(target=self._watch, name="ducking-watch", daemon=True).start()
+
+    def _watch(self) -> None:
+        import time
+
+        while True:
+            time.sleep(10)
+            self._tick()
+
+    def _tick(self) -> None:
+        """An app still on file (it went quiet mid-call) gets its volume back within seconds of playing again,
+        not only the next time Jarvis goes idle (1 Dec: Jarvis quit first, and they stayed at 25%)."""
+        if self._saved and not self._active:
+            self.restore_later()
 
     def _sessions(self):
         import comtypes
@@ -99,7 +114,9 @@ class Ducker:
             if self._active:
                 return
             try:
-                sessions = list(self._sessions())
+                # only apps making sound right now (1 Dec: quiet ones like Remote Desktop and Windows' shell were
+                # lowered too, then closed their audio before they could be put back). State 1 = active.
+                sessions = [s for s in self._sessions() if getattr(s, "State", 1) == 1]
                 seen: dict[str, float] = {}
                 for s in sessions:   # an app can have several sessions (Chrome): keep its loudest
                     n = self._name(s)
@@ -143,9 +160,12 @@ class Ducker:
             for n in set(back) | set(mine):
                 self._saved.pop(n, None)
                 self._set.pop(n, None)
-            if self._saved:   # not playing right now: put back when it plays again
-                log.info("app volume to put back when it plays again: %s",
-                         ", ".join(f"{n} {round(v * 100)}%" for n, v in self._saved.items()))
+            waiting = ", ".join(f"{n} {round(v * 100)}%" for n, v in sorted(self._saved.items()))
+            if waiting and waiting != self._told:   # not playing right now: put back when it plays again
+                log.info("app volume to put back when it plays again: %s", waiting)
+            if back:
+                log.info("app volume put back: %s", ", ".join(sorted(set(back))))
+            self._told = waiting
             self._write()
 
     def recover(self) -> None:

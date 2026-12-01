@@ -20,8 +20,9 @@ class Vol:
 
 
 class Sess:
-    def __init__(self, name, pid, v):
+    def __init__(self, name, pid, v, state=1):
         self.ProcessId = pid
+        self.State = state
         self.Process = type("P", (), {"name": lambda s, n=name: n})()
         self.SimpleAudioVolume = Vol(v)
 
@@ -31,11 +32,12 @@ class Mixer:
     def __init__(self, **apps):
         self.apps = {n: v for n, v in apps.items()}
         self.silent = set()   # apps not playing right now: no audio session, but Windows keeps their volume
+        self.idle = set()     # apps with an audio session that isn't making sound right now
         self.pid = 100
 
     def sessions(self):
         self.pid += 1
-        out = [Sess(n, self.pid, v) for n, v in self.apps.items() if n not in self.silent]
+        out = [Sess(n, self.pid, v, 0 if n in self.idle else 1) for n, v in self.apps.items() if n not in self.silent]
         self._live = out
         return out
 
@@ -46,7 +48,9 @@ class Mixer:
 
 def _ducker(mixer, path, level=0.25):
     d = Ducker.__new__(Ducker)
-    d.level, d.enabled, d.state_path, d._saved, d._set, d._active = level, True, path, {}, {}, False
+    d.level, d.enabled, d.state_path, d._saved, d._set, d._active, d._told = level, True, path, {}, {}, False, ""
+    from concurrent.futures import ThreadPoolExecutor
+    d.pool = ThreadPoolExecutor(1)
     import threading
     d._lock = threading.Lock()
     d._sessions = lambda: iter(mixer.sessions())
@@ -149,3 +153,31 @@ def test_lower_and_put_back_happen_in_order_and_quit_puts_everything_back(tmp_pa
     assert m.apps["chrome.exe"] == 1.0 and not (tmp_path / "d.json").exists()
     d.duck_later()          # anything after quitting is ignored
     d.restore_later()
+
+
+def test_apps_not_making_sound_are_left_alone(tmp_path):
+    """1 Dec: Remote Desktop and Windows' shell were lowered while silent, then closed their audio before they
+    could be put back."""
+    m = Mixer(**{"spotify.exe": 1.0, "msrdc.exe": 1.0, "shellexperiencehost.exe": 1.0})
+    m.idle = {"msrdc.exe", "shellexperiencehost.exe"}
+    d = _ducker(m, tmp_path / "d.json")
+    d.duck()
+    m.sync()
+    assert m.apps == {"spotify.exe": 0.25, "msrdc.exe": 1.0, "shellexperiencehost.exe": 1.0}
+
+
+def test_a_quiet_app_is_put_back_soon_after_it_plays_again(tmp_path):
+    m = Mixer(**{"chrome.exe": 1.0})
+    path = tmp_path / "d.json"
+    d = _ducker(m, path)
+    d.duck()
+    m.sync()
+    m.silent = {"chrome.exe"}
+    d.restore()                 # Jarvis goes idle; Chrome isn't playing
+    d._tick(); d.pool.shutdown(wait=True)
+    assert m.apps["chrome.exe"] == 0.25 and path.is_file()
+    m.silent = set()            # Chrome plays again: the watcher puts it back, no call needed
+    d.pool = __import__("concurrent.futures").futures.ThreadPoolExecutor(1)
+    d._tick(); d.pool.shutdown(wait=True)
+    m.sync()
+    assert m.apps["chrome.exe"] == 1.0 and not path.exists()
