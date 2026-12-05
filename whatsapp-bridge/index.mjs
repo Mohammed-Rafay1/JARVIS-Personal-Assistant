@@ -28,6 +28,8 @@ const logger = pino({ level: 'warn' }, pino.destination(2));
 fs.mkdirSync(cfg.mediaDir, { recursive: true });
 
 const sentByUs = new Set();   // our own replies show up in the self chat too; never treat them as commands
+const received = new Map();   // chat:id -> when to forget it
+const startedAt = Math.floor(Date.now() / 1000);
 let sock = null;
 let me = { pn: '', lid: '' };
 
@@ -47,13 +49,24 @@ function unwrap(m) {
   return msg;
 }
 
-async function onMessage(m) {
+async function onMessage(m, type) {
   const key = m.key || {};
   if (!key.id || sentByUs.has(key.id) || !fromYou(key, me, allowed, selfChat)) return;
-  const age = Date.now() / 1000 - Number(m.messageTimestamp || 0);
-  if (age > 120) return;   // backlog delivered after a reconnect: too old to act on
+  const timestamp = Number(m.messageTimestamp || 0);
+  const now = Date.now() / 1000;
+  if (!Number.isFinite(timestamp) || now - timestamp > 120) return;   // backlog after a reconnect: too old
+  // sent while the bridge was reconnecting arrives as 'append'; history from before this start is never acted on
+  if (type === 'append' && timestamp < startedAt) return;
   const msg = unwrap(m);
   const text = msg.conversation || msg.extendedTextMessage?.text || '';
+  if (!text.trim() && !msg.audioMessage) return;
+  // the same message can come twice (a decryption retry, or 'notify' and 'append'): answer it once
+  for (const [id, expires] of received) {
+    if (expires < now) received.delete(id);
+  }
+  const messageKey = key.remoteJid + ':' + key.id;
+  if (received.has(messageKey)) return;
+  received.set(messageKey, timestamp + 120);
   if (text.trim()) {
     emit({ type: 'message', id: key.id, chat: key.remoteJid, text: text.trim() });
     return;
@@ -134,8 +147,8 @@ async function connect() {
     }
   });
   sock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify') return;
-    for (const m of messages) onMessage(m).catch(e => log('message failed:', e?.message || e));
+    if (type !== 'notify' && type !== 'append') return;
+    for (const m of messages) onMessage(m, type).catch(e => log('message failed:', e?.message || e));
   });
 }
 

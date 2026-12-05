@@ -118,10 +118,14 @@ def _flow(monkeypatch):
 
 def test_who_are_you_is_not_taken_as_a_recipient(monkeypatch):
     j, said, chats = _flow(monkeypatch)
+    j.player = type("P", (), {"busy": False, "play": lambda *a: None, "stop": lambda *a: None})()
     j.pending = {"kind": "email_recipient"}
     asyncio.run(j.handle_text("Jarvis who are u?", typed=True))
-    assert chats == ["Jarvis who are u?"] and j.pending is None
+    assert j.pending is None
+    assert any(s.startswith("I'm Jarvis") for s in said)   # its own answer since 3 Dec, not the chat model's
     assert not any("address for that name" in s for s in said)
+    asyncio.run(j.handle_text("Jarvis should I learn Python or JavaScript first?", typed=True))
+    assert chats == ["Jarvis should I learn Python or JavaScript first?"]
 
 
 def test_not_now_cancels_the_email(monkeypatch):

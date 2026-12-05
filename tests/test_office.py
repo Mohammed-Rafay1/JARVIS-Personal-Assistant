@@ -319,8 +319,8 @@ def test_harder_edits_go_through_the_model(jarvis, monkeypatch):
 def test_chat_still_works_while_a_file_is_open(jarvis):
     j, said, chats, fake, _ = jarvis
     _turn(j, "new excel file")
-    _turn(j, "How are you?")
-    assert chats == ["How are you?"] and fake.applied == []
+    _turn(j, "Should I learn Python or JavaScript first?")
+    assert chats == ["Should I learn Python or JavaScript first?"] and fake.applied == []
     _turn(j, "open youtube")                        # and other commands are still commands
     assert fake.applied == [] and j.tools_ran
 

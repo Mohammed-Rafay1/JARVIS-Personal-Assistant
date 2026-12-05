@@ -38,9 +38,15 @@ def normalize(text: str) -> str:
     t = re.sub(r"[^\w\s@.'%\-:]", " ", t)
     t = re.sub(r"(?<!\w)\.|\.(?!\w)", " ", t)          # drop sentence dots, keep dots inside domains/emails
     t = re.sub(r"\s+", " ", t).strip()
+    # typed shorthand on WhatsApp (3 Dec: "What u can do for me" missed the capabilities answer and the chat model
+    # made up features; "How are u", "Whats ur name")
+    t = re.sub(r"(?<![\w.])r u(?![\w.'])", "are you", t)
+    t = re.sub(r"(?<![\w.])u(?![\w.'])", "you", t)
+    t = re.sub(r"(?<![\w.])ur(?![\w.'])", "your", t)
+    t = re.sub(r"(?<![\w.])(?:plz|pls)(?![\w.'])", "please", t)
+    t = re.sub(r"(?<![\w.])(?:thx|thanx)(?![\w.'])", "thanks", t)
     t = re.sub(r"\b([b-hj-z]) ([b-hj-z])\b", r"\1\2", t)   # spelled-out letters: "v s code" -> "vs code"
     t = re.sub(r"\s*\b(?:for me|on my behalf)\b", "", t)    # "open youtube for me on chrome"
-    t = re.sub(r"\b(can|could|would|will) u\b", r"\1 you", t)  # typed shorthand: "can u send an email"
     t = re.sub(r"\bwhat'?s ?app\b", "whatsapp", t)  # Whisper's spelling of WhatsApp (not "what's up")
     # "dropped an email for me" (20 Nov) was "draft an email for me"
     t = re.sub(r"^(?:dropped|drafted|drop) (an?|the|new|a new) (e-?mail|mail|reply)\b", r"draft \1 \2", t)
@@ -165,6 +171,13 @@ def is_goodbye(t: str) -> bool:
 _ACK = re.compile(r"^(?:listen to me|listen me|are you listening|are you listening to me|can you hear me|hear me|"
                   r"do you hear me|you hear me|you listening|you listening to me|listening to me|"
                   r"you there|are you there|hello|hi|hey|testing|test|mic test|listen)$")
+# small talk with one right answer: the chat model gave a different one each time ("I'm just a software, sir",
+# "I'm a bit of a chatbot", "I'm fine, sir, just checking in on your plans for the weekend")
+_HOW_ARE_YOU = re.compile(r"^(?:(?:hi|hello|hey) )?(?:how are you|how are you doing|how're you|how you doing|"
+                          r"how's it going|how is it going|how have you been|how's everything|how do you do|"
+                          r"are you (?:ok|okay|good|well|fine|alright))(?: today| now| sir)?$")
+_YOUR_NAME = re.compile(r"^(?:what(?:'s| is|s) your name|your name|tell me your name|who are you|"
+                        r"what should i call you|what do i call you|what are you called)$")
 
 
 def parse_choice(t: str) -> int | None:
@@ -1007,6 +1020,10 @@ def _parse(text: str, default_service: str = "youtube",
         return Intent("stop")
     if _ACK.match(t):
         return Intent("ack")
+    if _HOW_ARE_YOU.match(t):
+        return Intent("smalltalk", {"kind": "how"})
+    if _YOUR_NAME.match(t):
+        return Intent("smalltalk", {"kind": "name"})
     if _PLAY_IT.match(t):  # "start it", "play it", "press play": the song just asked for, or resume
         return Intent("play_it")
     if t.startswith("listen to "):

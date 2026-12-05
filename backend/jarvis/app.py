@@ -173,7 +173,7 @@ def _is_conversation(raw: str, t: str) -> bool:
 
 
 # commands whose words come from a fixed list, so the fast recogniser's text is reliable enough
-_CLOSED_INTENTS = {"stop", "help", "ack", "tell_time", "set_volume", "media_control", "lock_screen", "sleep_pc",
+_CLOSED_INTENTS = {"stop", "help", "ack", "smalltalk", "tell_time", "set_volume", "media_control", "lock_screen", "sleep_pc",
                    "claude_projects", "check_email", "emails_to_reply", "close_app", "open_any", "open_website",
                    "play_spotify_liked", "email_ask_content", "whatsapp_ask", "calculate", "ask_song",
                    "office_open", "office_save", "office_undo", "play_it"}
@@ -1261,6 +1261,12 @@ class Jarvis:
                     results.append(Result(f"Hello, {self.cfg['address_as']}. What can I do for you?"))
                 else:
                     results.append(Result(f"Loud and clear, {self.cfg['address_as']}. Go ahead."))
+                continue
+            if intent.tool == "smalltalk":
+                sir = self.cfg["address_as"]
+                results.append(Result(f"All systems running smoothly, {sir}, thank you. How can I help?"
+                                      if intent.args.get("kind") == "how" else
+                                      f"I'm Jarvis, {sir}, your assistant on this laptop. What can I do for you?"))
                 continue
             if intent.tool == "search_last":  # "yes, search it": the question Jarvis just answered from memory
                 if self._last_question:
