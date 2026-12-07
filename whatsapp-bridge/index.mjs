@@ -28,8 +28,12 @@ const logger = pino({ level: 'warn' }, pino.destination(2));
 fs.mkdirSync(cfg.mediaDir, { recursive: true });
 
 const sentByUs = new Set();   // our own replies show up in the self chat too; never treat them as commands
-const received = new Map();   // chat:id -> when to forget it
-const startedAt = Math.floor(Date.now() / 1000);
+// chat:id -> when to forget it. Kept on disk: after a restart the same messages come again as 'append', and a
+// command already answered (a "send it") must never run twice.
+const seenFile = path.join(path.dirname(cfg.mediaDir), 'whatsapp-seen.json');
+const received = new Map(Object.entries((() => {
+  try { return JSON.parse(fs.readFileSync(seenFile, 'utf8')); } catch { return {}; }
+})()));
 let sock = null;
 let me = { pn: '', lid: '' };
 
@@ -39,6 +43,34 @@ function log(...a) { process.stderr.write(a.join(' ') + '\n'); }
 function remember(id) {
   sentByUs.add(id);
   if (sentByUs.size > 500) sentByUs.delete(sentByUs.values().next().value);
+}
+
+// WhatsApp sends the time as a number or as a 64-bit Long object (Number() of a Long is NaN): 0 if unknown
+function seconds(t) {
+  const n = typeof t?.toNumber === 'function' ? t.toNumber() : Number(t || 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// 5 Dec: after re-linking, your "Message yourself" chat came under a LID that isn't the one on the account
+// (sock.user.lid), so everything you sent was skipped as "another chat". WhatsApp's own LID -> number map says
+// whose it is: only a LID that maps to your own number counts, so nobody else can command Jarvis this way.
+const yourLids = new Set();
+async function isYourOtherId(key) {
+  const chat = jidNormalizedUser(key.remoteJid || '');
+  if (!selfChat || !key.fromMe || !chat.endsWith('@lid') || !me.pn) return false;
+  if (yourLids.has(chat)) return true;
+  try {
+    const pn = await sock?.signalRepository?.lidMapping?.getPNForLID(key.remoteJid);
+    if (pn && jidNormalizedUser(pn) === me.pn) {
+      yourLids.add(chat);
+      log('your own chat found under another WhatsApp ID; answering it');
+      return true;
+    }
+    if (!pn) log('a chat ID WhatsApp has no number for yet');
+  } catch (e) {
+    log('could not look up a WhatsApp ID:', e?.message || e);
+  }
+  return false;
 }
 
 function unwrap(m) {
@@ -51,22 +83,42 @@ function unwrap(m) {
 
 async function onMessage(m, type) {
   const key = m.key || {};
-  if (!key.id || sentByUs.has(key.id) || !fromYou(key, me, allowed, selfChat)) return;
-  const timestamp = Number(m.messageTimestamp || 0);
+  if (!key.id || sentByUs.has(key.id)) return;
+  const where = String(key.remoteJid || '').split('@')[1] || '?';
+  if (!fromYou(key, me, allowed, selfChat) && !(await isYourOtherId(key))) {
+    if (key.fromMe && where !== 'g.us' && where !== 'broadcast' && where !== 'newsletter') {
+      log(`skipped a message you sent in another chat (${where})`);   // which kind of chat only, never who or what
+    }
+    return;
+  }
+  const timestamp = seconds(m.messageTimestamp);
   const now = Date.now() / 1000;
-  if (!Number.isFinite(timestamp) || now - timestamp > 120) return;   // backlog after a reconnect: too old
-  // sent while the bridge was reconnecting arrives as 'append'; history from before this start is never acted on
-  if (type === 'append' && timestamp < startedAt) return;
+  // Sent while the bridge was reconnecting, it arrives as 'append' up to a minute or two late (5 Dec: two were
+  // dropped at 129 s and 167 s, and one sent just before the bridge started vanished without a word). Anything
+  // older is history, never a command.
+  if (timestamp && now - timestamp > 300) {
+    log(`skipped an old message (${Math.round(now - timestamp)}s, ${type})`);
+    return;
+  }
   const msg = unwrap(m);
   const text = msg.conversation || msg.extendedTextMessage?.text || '';
-  if (!text.trim() && !msg.audioMessage) return;
+  if (!text.trim() && !msg.audioMessage) {
+    const kinds = Object.keys(msg).filter(k => k !== 'messageContextInfo');
+    if (m.messageStubType) log(`skipped a message WhatsApp couldn't open (stub ${m.messageStubType})`);
+    else if (kinds.length && !kinds.every(k => /protocol|reaction|senderKey/i.test(k))) {
+      log(`skipped a message with no text (${kinds.join(', ')})`);
+    }
+    return;
+  }
   // the same message can come twice (a decryption retry, or 'notify' and 'append'): answer it once
   for (const [id, expires] of received) {
     if (expires < now) received.delete(id);
   }
   const messageKey = key.remoteJid + ':' + key.id;
   if (received.has(messageKey)) return;
-  received.set(messageKey, timestamp + 120);
+  received.set(messageKey, now + 600);
+  try { fs.writeFileSync(seenFile, JSON.stringify(Object.fromEntries(received))); }
+  catch (e) { log('could not save answered messages:', e?.message || e); }
   if (text.trim()) {
     emit({ type: 'message', id: key.id, chat: key.remoteJid, text: text.trim() });
     return;
